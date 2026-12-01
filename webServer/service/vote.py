@@ -1,4 +1,3 @@
-from decimal import Decimal
 from typing import List, Optional
 
 from sqlalchemy import select
@@ -19,6 +18,7 @@ from schema.vote import (
 )
 
 from util.datetimeConverter import datetimeConverter
+from util.threshold import passes_threshold
 from util.votingPeriod import voting_ended, voting_started
 
 
@@ -320,9 +320,6 @@ class VoteService:
         votes = await self.crud_vote.get_multi(session, Vote.nominate_id.in_(nomination_ids))
         judges = await self.crud_judge.get_multi(session, meeting_id=meeting.id)
 
-        # 用 Decimal 計算門檻，避免 0.7 × 10 = 7.000000000000001 之類的浮點誤差
-        required = Decimal(str(meeting.proportion)) * len(judges)
-
         for nomination in nominations:
             nomination_votes = [vote for vote in votes if vote.nominate_id == nomination.id]
             if not nomination_votes:
@@ -330,7 +327,7 @@ class VoteService:
             pass_count = sum(vote.pass_ for vote in nomination_votes)
             nomination.total_score = sum(vote.score for vote in nomination_votes)
             nomination.sort_average = sum(vote.sort for vote in nomination_votes) / len(nomination_votes)
-            nomination.threshold = 1 if Decimal(pass_count) >= required else 0
+            nomination.threshold = passes_threshold(pass_count, meeting.proportion, len(judges))
             nomination.updated_at = cur
 
     async def get_all(
