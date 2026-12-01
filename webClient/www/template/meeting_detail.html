@@ -291,7 +291,7 @@
         <div class="grid">
           <article class="project info-card" id="infoCard" hidden>
             <form id="infoForm" novalidate>
-              <p class="lock-hint" id="lockHint" hidden>投票已開始，提名通過門檻比例與投票日期無法修改。</p>
+              <p class="lock-hint" id="lockHint" hidden></p>
               <div class="info-grid">
                 <div class="field span-6">
                   <label for="iName">會議名稱<span class="req">*</span></label>
@@ -371,6 +371,18 @@
   </div>
 </div>
 
+<!-- ================= 截止後修改門檻比例的確認視窗（TPR10） ================= -->
+<div class="modal-backdrop" id="proportionModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="proportionModalTitle" aria-describedby="proportionModalText">
+    <h2 id="proportionModalTitle">確認修改提名通過門檻比例</h2>
+    <p id="proportionModalText">修改後將重新計算各提名是否通過門檻，計票結果的排序可能改變，確定儲存？</p>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-secondary" id="proportionCancel">取消</button>
+      <button type="button" class="btn btn-primary" id="proportionOk">確定儲存</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (function () {
   const $ = id => document.getElementById(id);
@@ -406,6 +418,7 @@
   // 後端英文訊息 → 中文（MD4）
   const RULE_MESSAGES = {
     "Voting has started; these fields can no longer be modified": "投票已開始，這些欄位無法修改",
+    "Voting is in progress; proportion can no longer be modified": "投票進行中，提名通過門檻比例無法修改",
     "voting_kickoff must be earlier than voting_deadline": "投票截止時間須晚於開始時間",
     "Voting has started; prizes can no longer be added": "投票已開始，無法新增獎項",
     "Voting has started; nominations can no longer be added": "投票已開始，無法新增提名",
@@ -456,6 +469,7 @@
   let loaded = {};             // 會議資訊表單載入時的值，用來找出有變更的欄位（MDR3）
   let prizes = [];             // [{ ...prize, nominations: [...] }]
   let votingStarted = false;
+  let phase = "draft";        // draft：投票開始前、open：投票期間、closed：截止後
 
   function showPageState(html, isError) {
     $("pageBody").hidden = true;
@@ -500,7 +514,10 @@
       return false;
     }
     meeting = r.data;
-    votingStarted = Math.floor(Date.now() / 1000) >= meeting.voting_kickoff;
+    // TP1：投票開始前 draft、投票期間 open、截止後 closed（剛好等於截止時間算截止後）
+    const now = Math.floor(Date.now() / 1000);
+    phase = now < meeting.voting_kickoff ? "draft" : now < meeting.voting_deadline ? "open" : "closed";
+    votingStarted = phase !== "draft";
     fillMeeting();
     return true;
   }
@@ -518,9 +535,14 @@
     Object.entries(loaded).forEach(([id, v]) => { $(id).value = v; });
     $("iJudges").value = meeting.total_judges;
 
-    // MDR5、MDQ6：投票開始後鎖定門檻比例與日期
-    ["iProportion", "iKickoff", "iDeadline"].forEach(id => { $(id).readOnly = votingStarted; });
-    $("lockHint").hidden = !votingStarted;
+    // TPR7、TPR8：門檻比例只在投票期間唯讀；投票日期在投票開始後一律唯讀（TPQ5）
+    $("iProportion").readOnly = phase === "open";
+    ["iKickoff", "iDeadline"].forEach(id => { $(id).readOnly = votingStarted; });
+    // TPR9：提示文字依時段顯示
+    $("lockHint").hidden = phase === "draft";
+    $("lockHint").textContent = phase === "open"
+      ? "投票進行中，提名通過門檻比例與投票日期無法修改。"
+      : phase === "closed" ? "投票已截止，投票日期無法修改；修改提名通過門檻比例後，將重新計算各提名是否通過門檻。" : "";
     // MDR6：投票開始後停用新增獎項
     $("addAwardBtn").disabled = votingStarted;
     $("addAwardBtn").title = votingStarted ? "投票已開始，無法新增獎項" : "";
@@ -560,6 +582,8 @@
     for (const id of INFO_FIELDS) {
       const cur = id === "iName" ? $(id).value.trim() : $(id).value;
       if (cur === loaded[id]) continue;
+      // 門檻比例以數值比較，例如 0.750 與 0.75 視為相同，不觸發截止後的確認視窗
+      if (id === "iProportion" && cur !== "" && Number(cur) === Number(loaded[id])) continue;
       if (id === "iName") body.name = cur;
       else if (id === "iBudget") body.total_budget = Number(cur);
       else if (id === "iProportion") body.proportion = Number(cur);
@@ -576,12 +600,19 @@
     if (!validateInfo()) return;
     const body = changedInfo();
     if (!Object.keys(body).length) { $("infoStatus").textContent = "已儲存"; return; }   // MDR4
+    // TPR10：截止後修改門檻比例時，先確認
+    if (phase === "closed" && "proportion" in body) { openProportionConfirm(body); return; }
+    await saveInfo(body);
+  });
+
+  async function saveInfo(body) {
     infoSaving = true; $("infoSubmit").disabled = true; $("infoSubmit").textContent = "儲存中…";
     const r = await api("PUT", "/meetings", { id: meetingId, ...body });
     infoSaving = false; $("infoSubmit").disabled = false; $("infoSubmit").textContent = "儲存會議資訊";
     if (!r.ok) {
       if (r.kind === "rule" && r.data?.locked_fields) {
-        r.data.locked_fields.forEach(f => INFO_ID[f] && setError(INFO_ID[f], "投票已開始，無法修改"));
+        // 門檻比例只在投票期間被擋；日期在投票開始後被擋（TP4）
+        r.data.locked_fields.forEach(f => INFO_ID[f] && setError(INFO_ID[f], f === "proportion" ? "投票進行中，無法修改" : "投票已開始，無法修改"));
         $("infoFormErr").textContent = ruleText(r);
       } else if (r.kind === "rule") {
         $("infoFormErr").textContent = ruleText(r);
@@ -593,8 +624,38 @@
       return;
     }
     // MDR7：重新取得會議，更新左側欄名稱與載入值
+    const recalculated = r.data?.recalculated_nominations || 0;
     await loadMeeting();
-    $("infoStatus").textContent = "已儲存";
+    $("infoStatus").textContent = recalculated > 0
+      ? `已儲存。已依新的門檻比例重新計算 ${recalculated} 筆提名`
+      : "已儲存";
+  }
+
+  /* ---------- 截止後修改門檻比例的確認視窗（TPR10） ---------- */
+  let pendingBody = null;
+  function openProportionConfirm(body) {
+    pendingBody = body;
+    $("proportionModal").hidden = false;
+    $("proportionOk").focus();
+  }
+  function closeProportionConfirm() {
+    $("proportionModal").hidden = true;
+    pendingBody = null;
+    $("infoSubmit").focus();
+  }
+  $("proportionCancel").addEventListener("click", closeProportionConfirm);   // 取消時不送出，保留輸入
+  $("proportionOk").addEventListener("click", async () => {
+    const body = pendingBody;
+    $("proportionModal").hidden = true;
+    pendingBody = null;
+    if (body && !infoSaving) await saveInfo(body);
+  });
+  $("proportionModal").addEventListener("keydown", e => {
+    if (e.key === "Escape") { e.preventDefault(); closeProportionConfirm(); return; }
+    if (e.key !== "Tab") return;
+    const first = $("proportionCancel"), last = $("proportionOk");   // Tab 只在視窗內循環
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   });
   $("infoForm").addEventListener("input", () => { $("infoStatus").textContent = ""; });
 
