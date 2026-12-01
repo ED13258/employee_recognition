@@ -1,6 +1,6 @@
 from typing import Dict, Optional
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.httpResponseMethod import HttpResponseMethod
@@ -9,15 +9,18 @@ from model.judge import Judge
 from model.meeting import Meeting
 from schema.judge import JudgeResponse
 from schema.meeting import (
-    CreateRequest, UpdateRequest, MeetingResponse, MeetingWithJudgesResponse, MeetingWithProgressResponse,
-    MeetingCreate, MeetingUpdate,
+    CreateRequest, UpdateRequest, MeetingResponse, MeetingUpdateResponse, MeetingWithJudgesResponse,
+    MeetingWithProgressResponse, MeetingCreate, MeetingUpdate,
 )
 
 from util.datetimeConverter import datetimeConverter
+from util.threshold import recalculate_meeting_thresholds
 from util.votingPeriod import voting_started
 
-# 投票開始後不得修改的欄位。total_judges 建立後即不可修改（MDR12），不在 UpdateRequest 中，所以不需列入
-LOCKED_AFTER_KICKOFF = ("proportion", "voting_kickoff", "voting_deadline")
+# 投票開始後（含截止後）不得修改的欄位。total_judges 建立後即不可修改（MDR12），不在 UpdateRequest 中，所以不需列入
+LOCKED_AFTER_KICKOFF = ("voting_kickoff", "voting_deadline")
+# 只在投票期間（開始 <= 目前 < 截止）不得修改的欄位；投票開始前與截止後可修改（TP1）
+LOCKED_DURING_VOTING = ("proportion",)
 
 # 每場會議中「投完所有可投票獎項」的評審人數（MP5）
 # - 可投票獎項：底下至少有一筆提名的獎項
@@ -153,8 +156,10 @@ class MeetingService:
         try:
             meeting_id = data.id
 
-            # 人數上限不可修改（MDR12），所以不再需要 D5 的會議鎖定
-            db_obj = await self.crud_meeting.get(session, id=meeting_id)
+            # 鎖定會議資料列：截止後修改門檻比例會重新計算門檻結果，同時有兩個修改時依序處理
+            db_obj = (await session.execute(
+                select(Meeting).where(Meeting.id == meeting_id).with_for_update()
+            )).scalars().first()
             if db_obj is None:
                 return await HttpResponseMethod.not_found(
                     message=f"Meeting {meeting_id} not found"
@@ -163,35 +168,55 @@ class MeetingService:
             update_data = MeetingUpdate(
                 **data.model_dump(exclude={"id"}, exclude_none=True)
             ).model_dump(exclude_none=True)
+            changed = {
+                field for field, value in update_data.items() if value != getattr(db_obj, field)
+            }
 
-            # 投票開始後，鎖定門檻比例、開始與截止時間
+            # TP1：依時段檢查。與原值相同的欄位不算修改（TPR3）
             cur = datetimeConverter.get_current_timestamp()
-            if cur >= db_obj.voting_kickoff:
-                changed = [
-                    field for field in LOCKED_AFTER_KICKOFF
-                    if field in update_data and update_data[field] != getattr(db_obj, field)
-                ]
-                if changed:
-                    return await HttpResponseMethod.bad_request(
-                        data={"locked_fields": changed},
-                        message="Voting has started; these fields can no longer be modified",
-                    )
+            started = cur >= db_obj.voting_kickoff
+            ended = cur >= db_obj.voting_deadline
+            locked = []
+            if started:
+                locked += [field for field in LOCKED_AFTER_KICKOFF if field in changed]
+            if started and not ended:
+                locked += [field for field in LOCKED_DURING_VOTING if field in changed]
+            if locked:
+                # 只有門檻比例在投票期間被擋時使用專屬訊息（TPR1）；含日期時沿用原本的訊息（TPR2）
+                only_proportion = all(field in LOCKED_DURING_VOTING for field in locked)
+                await session.rollback()
+                return await HttpResponseMethod.bad_request(
+                    data={"locked_fields": locked},
+                    message="Voting is in progress; proportion can no longer be modified" if only_proportion
+                    else "Voting has started; these fields can no longer be modified",
+                )
 
             # 開始時間必須早於截止時間（與現有值合併後檢查）
             kickoff = update_data.get("voting_kickoff", db_obj.voting_kickoff)
             deadline = update_data.get("voting_deadline", db_obj.voting_deadline)
             if kickoff >= deadline:
+                await session.rollback()
                 return await HttpResponseMethod.bad_request(
                     message="voting_kickoff must be earlier than voting_deadline",
                 )
 
-            result = await self.crud_meeting.update(session, obj_in=update_data, db_obj=db_obj)
-            response_data = MeetingResponse(**result.dict())
+            # 修改會議與重新計算門檻結果在同一個交易中，最後一次 commit（TPR4）
+            for field, value in update_data.items():
+                setattr(db_obj, field, value)
+            await session.flush()
+
+            recalculated = 0
+            if ended and "proportion" in changed:
+                recalculated = await recalculate_meeting_thresholds(session, db_obj, cur)
+            await session.commit()
+
+            response_data = MeetingUpdateResponse(**db_obj.dict(), recalculated_nominations=recalculated)
             return await HttpResponseMethod.ok(
                 data=response_data.model_dump(),
                 message=f"Meeting {meeting_id} updated successfully",
             )
         except Exception as e:
+            await session.rollback()
             return await HttpResponseMethod.server_error(e)
 
     async def delete(self, session: AsyncSession, meeting_id: int):

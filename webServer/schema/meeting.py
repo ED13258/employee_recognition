@@ -38,6 +38,11 @@ class MeetingResponse(BaseModel):
     created_at: int
 
 
+class MeetingUpdateResponse(MeetingResponse):
+    """PUT /meetings 的回應：截止後修改門檻比例時，重新計算門檻結果的提名數量（TP5），沒有重新計算時為 0"""
+    recalculated_nominations: int
+
+
 class MeetingWithJudgesResponse(MeetingResponse):
     """POST /meetings 的回應：會議與一併建立的評委（VP6.1）"""
     judges: List[JudgeResponse]
