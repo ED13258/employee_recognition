@@ -409,7 +409,6 @@
 
   // 後端英文訊息 → 中文（VD4）
   const RULE_MESSAGES = {
-    "deduct_instant_bonus cannot be greater than issue_bonus": "扣除即時獎勵不得大於核定獎金",
     "Nomination does not belong to this prize": "部分提名已不存在，請重新載入",
     "Duplicate nominate_id in items": "資料重複，請重新載入",
   };
@@ -637,11 +636,10 @@
       const issue = parseMoney(input(n, "issue_bonus").value);
       const deduct = parseMoney(input(n, "deduct_instant_bonus").value);
       const comment = input(n, "comment").value.trim() || null;
-      // VDR6：前端檢查
+      // VDR6：前端檢查只有金額格式；扣除即時獎勵可以大於核定獎金（BGR3），實發金額可為負數
       const bad = [];
       if (Number.isNaN(issue)) { bad.push("核定獎金須為 0 以上的整數"); input(n, "issue_bonus").setAttribute("aria-invalid", "true"); }
       if (Number.isNaN(deduct)) { bad.push("扣除即時獎勵須為 0 以上的整數"); input(n, "deduct_instant_bonus").setAttribute("aria-invalid", "true"); }
-      if (!bad.length && (deduct || 0) > (issue || 0)) { bad.push("扣除即時獎勵不得大於核定獎金"); input(n, "deduct_instant_bonus").setAttribute("aria-invalid", "true"); }
       if (bad.length) { errors.push(`${no[n]}：${bad.join("、")}`); continue; }
       // VDR5：只送出有修改的欄位
       const change = {};
@@ -651,7 +649,7 @@
       if (Object.keys(change).length) items.push({ nominate_id: n, ...change });
     }
     if (errors.length) { errBox.textContent = errors.join("\n"); return; }
-    if (!items.length) { status.textContent = "已儲存"; return; }
+    if (!items.length) { status.textContent = savedText(); return; }
 
     savingPrize.add(pid); btn.disabled = true; btn.textContent = "儲存中…";
     const r = await api("PUT", `/prizes/${pid}/bonuses`, { items });
@@ -666,9 +664,7 @@
         ids.forEach(n => card.querySelectorAll(`[data-n="${n}"][data-k]`).forEach(i => {
           if (i.dataset.k !== "comment") i.setAttribute("aria-invalid", "true");
         }));
-        const known = ids.filter(n => no[n]);
-        errBox.textContent = known.length && r.message === "deduct_instant_bonus cannot be greater than issue_bonus"
-          ? known.map(n => `${no[n]}：${msg}`).join("\n") : msg;
+        errBox.textContent = msg;
       } else if (r.kind === "validation") {
         const lines = r.errors.map(err => {
           const loc = err.loc || [];
@@ -685,7 +681,16 @@
     // VDR7：重新取得該獎項與獎金彙總
     const p = prizes.find(x => x.id === pid);
     const [ok] = await Promise.all([loadRanking(p), loadBudget()]);
-    if (ok) cardEl(pid).querySelector(`[data-fund-status="${pid}"]`).textContent = "已儲存";
+    if (ok) cardEl(pid).querySelector(`[data-fund-status="${pid}"]`).textContent = savedText();
+  }
+
+  // BGR6、BGR7：儲存後依目前選擇的「剩餘預算依」與已儲存的獎金彙總判斷，剩餘預算低於 0 時提醒，不阻擋
+  function savedText() {
+    if (!budget) return "已儲存";
+    const rest = basis === "net"
+      ? budget.total_budget - budget.total_net_bonus
+      : budget.total_budget - budget.total_issue_bonus;
+    return rest < 0 ? "已儲存。剩餘預算已低於 0" : "已儲存";
   }
 
   awardList.addEventListener("click", e => {
