@@ -11,7 +11,6 @@ from schema.nominate import CreateRequest, UpdateRequest, NominateResponse, Nomi
 from util.datetimeConverter import datetimeConverter
 from util.votingPeriod import voting_started
 
-BONUS_FIELDS = ("issue_bonus", "deduct_instant_bonus")
 PERSON_FIELDS = ("manager_name", "employee_name")   # 上司與下屬名稱，只能在投票開始前修改（NCR4）
 
 
@@ -124,20 +123,8 @@ class NominateService:
                     message="Voting has started; manager_name and employee_name can no longer be modified",
                 )
 
-            # NR10：扣除即時獎金不得大於核定獎金，與現有值合併後比較，空值視為 0
             # NR8、NR9：不檢查投票時間、門檻結果與總預算
-            if any(field in update_data for field in BONUS_FIELDS):
-                issue_bonus = update_data["issue_bonus"] if "issue_bonus" in update_data else db_obj.issue_bonus
-                deduct = (
-                    update_data["deduct_instant_bonus"]
-                    if "deduct_instant_bonus" in update_data
-                    else db_obj.deduct_instant_bonus
-                )
-                if (deduct or 0) > (issue_bonus or 0):
-                    return await HttpResponseMethod.bad_request(
-                        data={"issue_bonus": issue_bonus, "deduct_instant_bonus": deduct},
-                        message="deduct_instant_bonus cannot be greater than issue_bonus",
-                    )
+            # BGR3：扣除即時獎勵可以大於核定獎金（原 NR10 已移除），實發金額可為負數
 
             # NR12：每次修改都更新 updated_at
             update_data["updated_at"] = datetimeConverter.get_current_timestamp()
