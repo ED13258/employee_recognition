@@ -132,6 +132,7 @@ class PrizeService:
     async def update_bonuses(self, session: AsyncSession, prize_id: int, data: BonusBatchRequest):
         """
         VD6.2：一次儲存一個獎項多筆提名的核定獎金、扣除即時獎勵與備註。
+        扣除即時獎勵可以大於核定獎金（BGR3）。
         所有檢查通過後才寫入，最後一次 commit；任何失敗都不會修改資料。
         不檢查投票時間（VDQ5）與總預算（NR9）。
         """
@@ -165,22 +166,11 @@ class PrizeService:
                     message="Nomination does not belong to this prize",
                 )
 
-            # NR10：扣除即時獎勵不得大於核定獎金，與現有值合併後比較，空值視為 0
-            changes, invalid = [], []
-            for item in data.items:
-                update_data = item.model_dump(exclude={"nominate_id"}, exclude_unset=True)
-                nomination = nominations[item.nominate_id]
-                issue = update_data.get("issue_bonus", nomination.issue_bonus)
-                deduct = update_data.get("deduct_instant_bonus", nomination.deduct_instant_bonus)
-                if (deduct or 0) > (issue or 0):
-                    invalid.append(item.nominate_id)
-                changes.append((nomination, update_data))
-            if invalid:
-                await session.rollback()
-                return await HttpResponseMethod.bad_request(
-                    data={"nominate_ids": invalid},
-                    message="deduct_instant_bonus cannot be greater than issue_bonus",
-                )
+            # BGR3：扣除即時獎勵可以大於核定獎金（原 NR10 已移除），實發金額可為負數；仍不檢查總預算（NR9）
+            changes = [
+                (nominations[item.nominate_id], item.model_dump(exclude={"nominate_id"}, exclude_unset=True))
+                for item in data.items
+            ]
 
             cur = datetimeConverter.get_current_timestamp()
             for nomination, update_data in changes:
